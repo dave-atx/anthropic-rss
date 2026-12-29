@@ -8,16 +8,17 @@ open, so its document is rebuilt on every run.
 Two document sets are derived from the same buckets:
 
     docs/archive-YYYY.json   closed years, committed  -- canonical state
-    docs/feed.json           current year, rebuilt    -- canonical state
-    docs/archive-YYYY.xml    closed years             -- RFC 5005 archives
-    docs/atom.xml            subscription document    -- RFC 5005 current
+    docs/current.json        current year, rebuilt    -- canonical state
+    docs/archive-YYYY.xml    every year               -- RFC 5005 archives
+    docs/atom.xml, feed.json newest posts             -- subscription documents
 
 The JSON documents partition the corpus exactly: every post appears in exactly
-one of them, so `archives + feed.json` round-trips the full state. The Atom
-subscription document does *not* follow that rule -- it tops up from older
-years to stay useful (see `partition`), so an entry can appear both in
-atom.xml and in an archive. RFC 5005 tolerates that; clients dedupe on the
-`atom:id` tag URI.
+one of them, so `archives + current.json` round-trips the full state. The
+subscription documents repeat the newest of those posts, whatever their year.
+RFC 5005 tolerates an entry in both atom.xml and an archive; clients dedupe on
+the `atom:id` tag URI. The current year's archive-YYYY.xml still grows, which
+RFC 5005 discourages, but it is the only Atom document with the year's older
+posts.
 """
 
 from collections import defaultdict
@@ -26,10 +27,9 @@ from datetime import UTC, datetime
 
 from .models import Post
 
-# Floor for the subscription document. Bucketing by year means that on Jan 1
-# the current year is empty, which would leave a new subscriber with nothing
-# to read; topping up from the previous year avoids that cliff.
-MIN_SUBSCRIPTION_ENTRIES = 20
+# Size of the subscription documents. Readers fetch them whole on every change,
+# and a full year is ~12 MB. About a month of posts.
+SUBSCRIPTION_ENTRIES = 50
 
 
 def current_year(now: datetime | None = None) -> str:
@@ -57,10 +57,10 @@ class Partition:
     """What each published document should contain."""
 
     subscription: list[Post]
-    """Entries for atom.xml -- current year, topped up to MIN_SUBSCRIPTION_ENTRIES."""
+    """Entries for atom.xml and feed.json -- the newest, from any year."""
 
     current: list[Post]
-    """Entries for feed.json -- current year only, no top-up. State, so kept disjoint."""
+    """Entries for current.json -- current year only. State, so disjoint from the archives."""
 
     archives: dict[str, list[Post]]
     """year -> entries, for closed years only. Immutable once written."""
@@ -75,7 +75,7 @@ def partition(
     posts: dict[str, Post] | list[Post],
     *,
     year: str | None = None,
-    minimum: int = MIN_SUBSCRIPTION_ENTRIES,
+    limit: int = SUBSCRIPTION_ENTRIES,
 ) -> Partition:
     """Split posts into the current-year document and the closed-year archives.
 
@@ -98,10 +98,6 @@ def partition(
 
     current = _newest_first(current)
 
-    subscription = list(current)
-    if len(subscription) < minimum:
-        older = _newest_first([p for ps in buckets.values() for p in ps])
-        subscription.extend(older[: minimum - len(subscription)])
-
+    subscription = _newest_first(values)[:limit]
     archives = {y: _newest_first(ps) for y, ps in buckets.items()}
     return Partition(subscription=subscription, current=current, archives=archives)

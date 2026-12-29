@@ -8,9 +8,15 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .archives import partition
+from .archives import current_year, partition
 from .feed import atom_archive_url, atom_url, render_atom
-from .jsonfeed import jsonfeed_archive_url, jsonfeed_url, parse_jsonfeed, render_jsonfeed
+from .jsonfeed import (
+    jsonfeed_archive_url,
+    jsonfeed_current_url,
+    jsonfeed_url,
+    parse_jsonfeed,
+    render_jsonfeed,
+)
 from .models import Post
 from .scrape import REQUEST_DELAY, discover, fetch_post, fetch_sitemap_lastmods, fetch_text
 
@@ -19,7 +25,8 @@ logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).parent.parent
 DOCS_PATH = ROOT / "docs"
-CURRENT_JSON_PATH = DOCS_PATH / "feed.json"
+CURRENT_JSON_PATH = DOCS_PATH / "current.json"
+FEED_JSON_PATH = DOCS_PATH / "feed.json"
 ATOM_PATH = DOCS_PATH / "atom.xml"
 
 # The run saved everything, but some fetched posts had no body. The workflow
@@ -53,7 +60,7 @@ def _load_current_year() -> dict[str, Post]:
         logger.info("Loaded %d current-year post(s) from %s", len(current), CURRENT_JSON_PATH.name)
         return current
 
-    url = jsonfeed_url()
+    url = jsonfeed_current_url()
     logger.info("No local %s; trying the deployed copy at %s", CURRENT_JSON_PATH.name, url)
     text = fetch_text(url)
     if text:
@@ -74,26 +81,28 @@ def save_documents(posts: dict[str, Post]) -> None:
     part = partition(posts)
     DOCS_PATH.mkdir(parents=True, exist_ok=True)
 
-    CURRENT_JSON_PATH.write_text(render_jsonfeed(part.current, feed_url=jsonfeed_url()))
+    CURRENT_JSON_PATH.write_text(render_jsonfeed(part.current, feed_url=jsonfeed_current_url()))
     logger.info("Wrote %s (%d items)", CURRENT_JSON_PATH.name, len(part.current))
+    FEED_JSON_PATH.write_text(render_jsonfeed(part.subscription, feed_url=jsonfeed_url()))
+    logger.info("Wrote %s (%d items)", FEED_JSON_PATH.name, len(part.subscription))
 
     for year in part.archive_years:
         path = DOCS_PATH / f"archive-{year}.json"
         rendered = render_jsonfeed(part.archives[year], feed_url=jsonfeed_archive_url(year))
-        # Closed years are committed, and CI never commits. If one changes here
-        # -- which normally means a --backfill turned up a post nobody had seen
-        # -- the new file deploys but the next checkout silently reverts it, so
-        # say so loudly rather than losing the post on the following run.
-        if path.exists() and path.read_text() != rendered:
+        # Closed years live in git. The workflow commits what changes here: a
+        # year that just closed, or a post a --backfill or --refresh touched.
+        if not path.exists() or path.read_text() != rendered:
             logger.warning(
-                "%s changed. Closed-year archives are committed state: commit this file, "
-                "or the change is lost at the next checkout.",
+                "%s changed. If this isn't the workflow, commit it, or the change is lost.",
                 path.name,
             )
         path.write_text(rendered)
         logger.info("Wrote %s (%d items)", path.name, len(part.archives[year]))
 
-    years = part.archive_years  # oldest first
+    entries = dict(part.archives)
+    if part.current:
+        entries[current_year()] = part.current
+    years = sorted(entries)
     ATOM_PATH.write_text(
         render_atom(
             part.subscription,
@@ -107,7 +116,7 @@ def save_documents(posts: dict[str, Post]) -> None:
         path = DOCS_PATH / f"archive-{year}.xml"
         path.write_text(
             render_atom(
-                part.archives[year],
+                entries[year],
                 self_url=atom_archive_url(year),
                 archive=True,
                 current_url=atom_url(),
@@ -118,7 +127,7 @@ def save_documents(posts: dict[str, Post]) -> None:
                 next_archive_url=atom_archive_url(years[i + 1]) if i + 1 < len(years) else None,
             )
         )
-        logger.info("Wrote %s (%d entries)", path.name, len(part.archives[year]))
+        logger.info("Wrote %s (%d entries)", path.name, len(entries[year]))
 
 
 def _parse_stored_date(pub_date: str | None) -> datetime | None:
@@ -163,8 +172,8 @@ def stamp_discovery_times(fetched: dict[str, Post], now: datetime) -> int:
     """Give a newly discovered post the time we first saw it instead of
     midnight UTC, when that falls on the page's own Date (in UTC). fetch_post()
     only has a date, and midnight UTC renders as the previous evening in US
-    time zones. With hourly runs the discovery time trails the real publish
-    time by under an hour and never precedes it.
+    time zones. The discovery time trails the real publish time, usually by
+    minutes (the Worker polls every 10), and never precedes it.
 
     Unlike enrich_pub_dates this does not set pub_date_precise, so a same-day
     sitemap lastmod can still replace it with the real time. The timestamp is
@@ -250,7 +259,7 @@ def main() -> None:
     parser.add_argument(
         "--backfill",
         action="store_true",
-        help="Fetch every page of the claude.com listing, not just the first",
+        help="Fetch every page of the claude.com listings, plus anthropic.com's sitemap",
     )
     parser.add_argument(
         "--refresh",

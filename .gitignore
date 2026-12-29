@@ -13,8 +13,11 @@ dist/
 docs/atom.xml
 docs/archive-*.xml
 
-# Current-year state. Rebuilt every run, so committing it would mean a ~2 MB
-# blob twice a day; it round-trips through actions/cache instead, with the
+# Current-year state. Rebuilt every run, so committing it would mean a blob
+# of up to ~12 MB on every change; it round-trips through actions/cache instead, with the
 # deployed copy on Pages as the fallback. Closed years (docs/archive-*.json)
-# ARE committed -- they can never change again.
+# ARE committed -- they get no new posts.
+docs/current.json
+
+# The newest posts, rendered from the state.
 docs/feed.json

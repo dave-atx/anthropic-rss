@@ -41,16 +41,16 @@
 
   <h2>Full history</h2>
   <p>
-    The subscription feed carries the current year (at least the 20 most recent posts). Everything
-    older lives in per-year archive documents, published under
+    The subscription feeds carry the 50 most recent posts. Every post is also in a per-year archive
+    document, published under
     <a href="https://www.rfc-editor.org/rfc/rfc5005">RFC 5005</a>: follow the
     <code>prev-archive</code> link from <a href="atom.xml">atom.xml</a> to walk back through
-    <code>archive-<em>YYYY</em>.xml</code>. Closed years never change.
+    <code>archive-<em>YYYY</em>.xml</code>. Closed years get no new posts.
   </p>
   <p>
     Few readers walk those links automatically, so you can also fetch an archive directly, as
     <code>archive-<em>YYYY</em>.xml</code> (Atom) or <code>archive-<em>YYYY</em>.json</code>
-    (JSON Feed).
+    (JSON Feed; the current year is <a href="current.json">current.json</a>).
   </p>
   <p>
     <a href="atom.xml">atom.xml</a> · <a href="feed.json">feed.json</a> ·

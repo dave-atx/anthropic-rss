@@ -29,6 +29,10 @@ def jsonfeed_url() -> str:
     return f"{base_url()}/feed.json"
 
 
+def jsonfeed_current_url() -> str:
+    return f"{base_url()}/current.json"
+
+
 def jsonfeed_archive_url(year: str | int) -> str:
     return f"{base_url()}/archive-{year}.json"
 

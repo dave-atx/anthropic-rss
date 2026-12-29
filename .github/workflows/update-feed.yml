@@ -21,7 +21,7 @@ on:
         default: ""
 
 permissions:
-  contents: read
+  contents: write   # commits closed-year archives
   pages: write
   id-token: write
 
@@ -36,7 +36,11 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      # The branch, not the triggering commit: a queued run must see an archive
+      # the run before it committed.
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
 
       # Python comes from .python-version, installed by uv itself.
       - name: Install uv
@@ -48,11 +52,11 @@ jobs:
         run: uv sync --no-dev
 
       # Current-year state. A miss is recoverable: the run falls back to the
-      # copy deployed on Pages, then to the committed archives.
+      # copy deployed on Pages, then to a re-scrape.
       - name: Restore post state cache
         uses: actions/cache/restore@v6
         with:
-          path: docs/feed.json
+          path: docs/current.json
           key: posts-state-${{ github.run_id }}
           restore-keys: posts-state-
 
@@ -77,6 +81,22 @@ jobs:
           elif [ "$status" != 0 ]; then exit "$status"
           fi
 
+      # Closed years live in git. One changes when a year ends, or when a
+      # backfill or refresh touches an old post. Before the deploy and the cache
+      # save: if the push fails, the old cache still holds the posts.
+      - name: Commit closed-year archives
+        run: |
+          year=$(date -u +%Y)
+          for f in docs/archive-*.json; do
+            if [ "$f" != "docs/archive-$year.json" ]; then git add "$f"; fi
+          done
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Update closed-year archives"
+            git push
+          fi
+
       # Rendering is byte-deterministic, so a digest of docs/ identifies what
       # would be deployed. The state cache is keyed on it: an existing key
       # means this exact site was already deployed and saved.
@@ -88,7 +108,7 @@ jobs:
         id: deployed
         uses: actions/cache/restore@v6
         with:
-          path: docs/feed.json
+          path: docs/current.json
           key: posts-state-${{ steps.digest.outputs.sha }}
           lookup-only: true
 
@@ -106,13 +126,23 @@ jobs:
         id: deployment
         if: steps.deployed.outputs.cache-hit != 'true' || github.event_name != 'schedule'
         uses: actions/deploy-pages@v5
+        continue-on-error: true
+
+      # Pages sometimes can't find the artifact that was just uploaded.
+      - name: Wait before retrying the deploy
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+
+      - name: Retry the deploy
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v5
 
       # After the deploy, so a failed deploy isn't recorded as done.
       - name: Save post state cache
         if: steps.deployed.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: docs/feed.json
+          path: docs/current.json
           key: posts-state-${{ steps.digest.outputs.sha }}
 
       # Last, so the posts still deploy. Fails the run so it gets noticed.

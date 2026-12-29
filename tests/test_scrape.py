@@ -28,6 +28,7 @@ from claude_blog_rss.scrape import (
     parse_anthropic_sitemap,
     parse_claude_dev_index,
     parse_listing,
+    strip_classes,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -530,11 +531,92 @@ def test_anthropic_minified_research_post():
         "Read the technical report</a></p>"
         '<div class="PA4F1q_body" data-article-body="true"'
     )
-    assert body.index('class="PA4F1q_body"') < body.index('class="EaEYjq_Footnotes"')
-    assert body.count('class="EaEYjq_Footnotes"') == 1
-    # The footnotes' back-arrows are icons in links, not charts.
-    assert 'role="doc-backlink"' in body
+    assert body.index('class="PA4F1q_body"') < body.index('class="footnotes"')
+    assert "EaEYjq_Footnotes" not in body and "visibility:hidden" not in body
+    soup = BeautifulSoup(body, "lxml")
+    ids = [el["id"] for el in soup.find_all(id=True)]
+    refs = soup.select('sup > a.footnote[href^="#fn:"]')
+    notes = soup.select(".footnotes > ol > li[id]")
+    assert refs and len(refs) == len(notes) == len(soup.select("a.reversefootnote"))
+    for link in soup.select('a[href^="#fn"]'):
+        assert ids.count(link["href"][1:]) == 1
+    # The printed "01" label is gone; the <ol> numbers the notes.
+    assert notes[0].get_text().startswith("For our open-source research")
     assert "<svg" not in body and "View this chart" not in body
+
+
+def _footnoted(body: str, notes: str) -> BeautifulSoup:
+    page = (
+        f'<article><div class="PA4F1q_body">{body}</div>'
+        f'<div class="EaEYjq_Footnotes" style="visibility:hidden">{notes}</div></article>'
+    )
+    post = _parse_anthropic(BeautifulSoup(page, "lxml"), "https://www.anthropic.com/research/x")
+    return BeautifulSoup(post["html_body"], "lxml")
+
+
+def _site_ref(n: int) -> str:
+    return f'<sup><a href="#footnote-{n}" id="footnote-ref-{n}" role="doc-noteref">{n}</a></sup>'
+
+
+def _site_note(n: int, text: str) -> str:
+    return (
+        f'<p id="footnote-{n}"><span class="EaEYjq_Sup">0{n}</span>{text}'
+        f'<a href="#footnote-ref-{n}" role="doc-backlink"><svg></svg></a></p>'
+    )
+
+
+def test_footnotes_become_standard_markup():
+    soup = _footnoted(f"<p>Claim.{_site_ref(1)}</p>", _site_note(1, "Some <em>note</em>."))
+    assert str(soup.find("sup")) == (
+        '<sup id="fnref:1"><a aria-label="Footnote 1" class="footnote" href="#fn:1" '
+        'role="doc-noteref">1</a></sup>'
+    )
+    assert str(soup.find("li")) == (
+        '<li id="fn:1"><p>Some <em>note</em>. <a aria-label="Back to reference 1" '
+        'class="reversefootnote" href="#fnref:1" role="doc-backlink">↩</a></p></li>'
+    )
+
+
+def test_repeated_footnote_reference_gets_its_own_id_and_back_link():
+    soup = _footnoted(f"<p>A{_site_ref(1)} B{_site_ref(1)}</p>", _site_note(1, "Note."))
+    assert [s["id"] for s in soup.find_all("sup")] == ["fnref:1", "fnref:1:1"]
+    assert [a["href"] for a in soup.select(".reversefootnote")] == ["#fnref:1", "#fnref:1:1"]
+
+
+def test_bare_superscript_is_linked_only_to_an_otherwise_unreferenced_note():
+    # Captions carry unlinked references; elsewhere a bare <sup> is an exponent.
+    soup = _footnoted(
+        f"<p>x<sup>1</sup>{_site_ref(1)} y<sup>64</sup></p>"
+        "<figcaption>Cap<sup>2</sup></figcaption>",
+        _site_note(1, "One.") + _site_note(2, "Two."),
+    )
+    linked = [(s.get_text(), s.find("a") is not None) for s in soup.find_all("sup")]
+    assert linked == [("1", False), ("1", True), ("64", False), ("2", True)]
+
+
+def test_footnote_reference_without_a_note_is_left_alone():
+    soup = _footnoted(f"<p>{_site_ref(1)}{_site_ref(3)}</p>", _site_note(3, "Three."))
+    assert [a["href"] for a in soup.select("sup > a")] == ["#footnote-1", "#fn:3"]
+    assert soup.find("li")["value"] == "3"
+
+
+def test_anthropic_intro_and_acknowledgments_surround_the_body():
+    def body(main: str) -> str:
+        page = (
+            '<article><div class="EaEYjq_ContentWrapper">'
+            '<div class="EaEYjq_IntroSummaryWrap" style="visibility:hidden">Intro</div>'
+            f"{main}</div>"
+            '<section class="UxquqW_Section"><h2 style="visibility:hidden">Thanks</h2></section>'
+            "</article>"
+        )
+        url = "https://www.anthropic.com/news/x"
+        return _parse_anthropic(BeautifulSoup(page, "lxml"), url)["html_body"]
+
+    html = body('<div class="PA4F1q_body">Main <div class="UxquqW_Section">nested</div></div>')
+    assert BeautifulSoup(html, "lxml").get_text() == "IntroMain nestedThanks"
+    assert "visibility" not in html
+    # Without a body they are dropped, so check_bodies still notices.
+    assert body("<div>Main</div>") == ""
 
 
 def test_anthropic_minified_news_post():
@@ -682,3 +764,17 @@ def test_anthropic_page_falls_back_to_eyebrow_date():
     assert post["pub_date"] == "2026-09-28T00:00:00+00:00"
     assert post["date_str"] == "September 28, 2026"
     assert post["html_body"] == '<div class="Body-module-scss-module__z40yvW__body"><p>Hi</p></div>'
+
+
+def test_strip_classes_keeps_footnote_and_language_classes():
+    body = (
+        '<p class="PA4F1q_body" id="x">a class="b" '
+        '<a class="footnote PA4F1q_ref" href="#fn:1">1</a>'
+        '<code class="hljs language-python">x</code></p>'
+    )
+    stripped = strip_classes(body)
+    assert stripped == (
+        '<p id="x">a class="b" <a class="footnote" href="#fn:1">1</a>'
+        '<code class="language-python">x</code></p>'
+    )
+    assert strip_classes(stripped) == stripped

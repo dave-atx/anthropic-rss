@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 
+from claude_blog_rss import archives, main
 from claude_blog_rss.main import (
     _preserve_pub_times,
     check_bodies,
@@ -179,3 +180,34 @@ def test_check_bodies_keeps_new_bodyless_posts_but_not_lossy_refetches():
     }
     assert check_bodies(posts, fetched) == ["old", "new"]
     assert fetched == {"new": {"html_body": ""}, "fine": {"html_body": "<p>y</p>"}}
+
+
+def test_corpus_survives_the_turn_of_the_year(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "DOCS_PATH", tmp_path)
+    for name in ("CURRENT_JSON_PATH", "FEED_JSON_PATH", "ATOM_PATH"):
+        monkeypatch.setattr(main, name, tmp_path / getattr(main, name).name)
+    posts = {}
+    for i in range(60):
+        slug = f"p{i:02d}"
+        posts[slug] = {
+            "slug": slug,
+            "url": f"https://claude.dev/blog/{slug}/",
+            "title": slug,
+            "date_str": "",
+            "pub_date": f"2026-{i // 28 + 1:02d}-{i % 28 + 1:02d}T00:00:00+00:00",
+            "categories": [],
+            "authors": [],
+            "summary": "",
+            "image_url": "",
+            "html_body": "<p>x</p>",
+        }
+
+    for year in ("2026", "2027", "2027"):
+        for module in (archives, main):
+            monkeypatch.setattr(module, "current_year", lambda year=year: year)
+        main.save_documents(posts)
+        assert main.load_state() == posts
+        # Every post stays reachable by Atom, and the subscription stays small.
+        assert (tmp_path / "archive-2026.xml").read_text().count("<entry>") == 60
+        assert (tmp_path / "atom.xml").read_text().count("<entry>") == 50
+        assert "archive-2026.xml" in (tmp_path / "atom.xml").read_text()

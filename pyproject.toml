@@ -1,7 +1,7 @@
 [project]
 name = "claude-blog-rss"
 version = "0.1.0"
-description = "Unofficial Atom and JSON Feed generator for claude.com/blog"
+description = "Unofficial Atom and JSON Feed generator for Claude and Anthropic blog posts"
 requires-python = ">=3.14"
 dependencies = [
     "requests>=2.32",

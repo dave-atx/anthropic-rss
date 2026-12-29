@@ -1,7 +1,7 @@
 """Tests for splitting the corpus into published documents."""
 
 from claude_blog_rss.archives import (
-    MIN_SUBSCRIPTION_ENTRIES,
+    SUBSCRIPTION_ENTRIES,
     current_year,
     partition,
     post_year,
@@ -65,30 +65,22 @@ def test_json_documents_partition_the_corpus_exactly():
     assert len(seen) == len(set(seen)), "a post must appear in exactly one JSON document"
 
 
-def test_subscription_is_current_year_when_large_enough():
-    posts = make_year(2025, 10) + make_year(2026, 25)
+def test_subscription_is_the_newest_posts():
+    posts = make_year(2025, 28) + make_year(2026, 28)
+    p = partition(posts, year="2026", limit=10)
+
+    assert p.subscription == p.current[:10]
+    assert len(p.current) == 28, "the cap must not drop posts from the state"
+
+
+def test_subscription_reaches_into_older_years_in_january():
+    posts = make_year(2024, 28) + make_year(2025, 28) + make_year(2026, 2)
     p = partition(posts, year="2026")
 
-    assert p.subscription == p.current
-    assert len(p.subscription) == 25
-
-
-def test_subscription_tops_up_from_older_years_in_january():
-    posts = make_year(2025, 30) + make_year(2026, 2)
-    p = partition(posts, year="2026")
-
-    assert len(p.subscription) == MIN_SUBSCRIPTION_ENTRIES
-    assert [x["slug"] for x in p.subscription[:2]] == [x["slug"] for x in p.current]
-    # the padding is the newest of the closed years, not the oldest
-    assert p.subscription[2]["slug"] == "p2025-029"
-    # ...and topping up does not move those posts out of their archive
-    assert len(p.archives["2025"]) == 30
-
-
-def test_subscription_top_up_is_capped_by_what_exists():
-    posts = make_year(2025, 3) + make_year(2026, 1)
-    p = partition(posts, year="2026")
-    assert len(p.subscription) == 4
+    assert len(p.subscription) == SUBSCRIPTION_ENTRIES
+    assert p.subscription[:2] == p.current
+    assert p.subscription[2]["slug"] == "p2025-027"
+    assert len(p.archives["2025"]) == 28
 
 
 def test_empty_corpus():

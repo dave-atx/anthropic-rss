@@ -28,12 +28,12 @@ https://dave-atx.github.io/anthropic-rss/feed.json
 Add either URL to your feed reader (Feedly, NetNewsWire, Miniflux, …); both carry the same posts.
 Atom is the safer default — JSON Feed support is less widespread.
 
-New posts usually appear in the feeds within about 15 minutes of publication. The subscription feed carries the current year, and never fewer than the 20 most recent
-posts.
+New posts usually appear in the feeds within about 15 minutes of publication. The subscription feeds
+carry the 50 most recent posts, about a month's worth.
 
 ## Full history
 
-Older posts live in per-year archive documents published under
+Every post is in a per-year archive document, the current year included, published under
 [RFC 5005](https://www.rfc-editor.org/rfc/rfc5005) (Feed Paging and Archiving). `atom.xml` links to
 the most recent archive with `rel="prev-archive"`; each archive links further back the same way, is
 marked `<fh:archive/>`, and points at the subscription feed with `rel="current"`.
@@ -46,7 +46,9 @@ https://dave-atx.github.io/anthropic-rss/archive-2025.xml     Atom
 https://dave-atx.github.io/anthropic-rss/archive-2025.json    JSON Feed
 ```
 
-A year is *closed* once it is past: no post can be added to it, so its documents never change again.
+The current year's JSON is `current.json` until the year ends.
+
+A year is *closed* once it is past: it gets no new posts, though stored text is occasionally corrected.
 
 ## How it works
 
@@ -58,14 +60,15 @@ same indexes, scrapes any new posts, and rebuilds every document in `docs/`. If 
 Pages artifact via `actions/upload-pages-artifact` and `actions/deploy-pages`.
 
 The JSON Feed documents are also the scraper's state — there is no separate database. They partition
-the corpus exactly: `feed.json` holds the current year, `archive-YYYY.json` holds each closed year,
+the corpus exactly: `current.json` holds the current year, `archive-YYYY.json` holds each closed year,
 and every post appears in exactly one of them. Round-tripping through JSON is lossless, including
-raw `html_body`; the few fields JSON Feed has no slot for ride in the spec-sanctioned
+the full `html_body`; the few fields JSON Feed has no slot for ride in the spec-sanctioned
 `_claude_blog_rss` extension object.
 
 Closed-year archives are committed, so history is durable in git and a cache miss cannot lose it.
-The current year is not committed — it would be a ~2 MB blob on every change — and is recovered, in
-order, from `actions/cache`, the copy already deployed on Pages, or a re-scrape. All rendered XML is
+The current year is not committed — it would be a blob of up to ~12 MB on every change — and is
+recovered, in order, from `actions/cache`, the copy already deployed on Pages, or a re-scrape. When
+the year ends, the workflow commits it as `archive-YYYY.json`. All rendered XML is
 gitignored build output: it is regenerable, and coupled to the `feedgen` version, so committing it
 would churn every file on a library bump.
 
@@ -86,7 +89,12 @@ would churn every file on a library bump.
    git push
    ```
 
-6. The workflow in `.github/workflows/update-feed.yml` takes it from there
+6. The workflow in `.github/workflows/update-feed.yml` takes it from there, every 6 hours
+7. Optional, for updates within minutes: deploy the Worker. In `worker/wrangler.jsonc`, set
+   `DISPATCH_REPO` to your repo and the KV namespace id to one of your own. Give the Worker a
+   `GITHUB_TOKEN` secret (`npx wrangler secret put GITHUB_TOKEN`; a fine-grained token for your repo
+   with Actions read/write), and the repo the secrets `CLOUDFLARE_API_TOKEN` and
+   `CLOUDFLARE_ACCOUNT_ID`. `deploy-worker.yml` then deploys it when `worker/` changes on `main`
 
 ## Development
 
@@ -95,7 +103,7 @@ uv sync --group dev
 uv run pytest
 uv run ruff check .             # lint
 uv run update-feed              # normal run
-uv run update-feed --backfill   # also walk every page of the claude.com listings
+uv run update-feed --backfill   # also every page of the claude.com listings, and anthropic.com's sitemap
 uv run update-feed --refresh    # re-fetch all known posts, overwriting stored data
 ```
 

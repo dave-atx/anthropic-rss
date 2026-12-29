@@ -305,10 +305,30 @@ def fetch_post(slug: str, url: str | None = None) -> Post | None:
     # then assumes Latin-1. Given bytes, the parser honors <meta charset>.
     post = parser(BeautifulSoup(resp.content, "lxml"), final_url)
     post["slug"] = slug
+    post["html_body"] = strip_classes(post["html_body"])
     for field in ("html_body", "pub_date"):
         if not post[field]:
             logger.warning("No %s for %s; has the markup changed?", field, final_url)
     return post
+
+
+_TAG = re.compile(r"<[a-zA-Z][^>]*>")
+_CLASS_ATTR = re.compile(r' class="([^"]*)"')
+_KEPT_CLASS = re.compile(r"footnotes?|reversefootnote|language-[\w-]+")
+
+
+def strip_classes(body: str) -> str:
+    """Drop the sites' CSS classes, ~15% of a feed's size and useless without
+    their stylesheets. Kept: the ones `_standardize_footnotes` sets, and code
+    languages. Works on the serialized body, where bs4 has escaped any `<` or
+    `>` outside tags.
+    """
+
+    def kept(m: re.Match[str]) -> str:
+        names = [c for c in m[1].split() if _KEPT_CLASS.fullmatch(c)]
+        return f' class="{" ".join(names)}"' if names else ""
+
+    return _TAG.sub(lambda tag: _CLASS_ATTR.sub(kept, tag[0]), body)
 
 
 def _parser_for(url: str):
@@ -387,6 +407,10 @@ _ANTHROPIC_BODY = _module_class("Body", "body", minified=True)
 # `MooFootnotes…__footnotes` on launch pages; article pages now also put their
 # footnotes in a `…_Footnotes` div after the body.
 _ANTHROPIC_FOOTNOTES = _module_class(r"\w+", "[Ff]ootnotes", minified=True)
+# Article pages: a summary above the body, and blocks after it, directly under
+# <article> (acknowledgments).
+_ANTHROPIC_INTRO = _module_class(r"\w+", "IntroSummaryWrap", minified=True)
+_ANTHROPIC_SECTION = _module_class(r"\w+", "Section", minified=True)
 _ANTHROPIC_SUBJECTS = _module_class("PostDetail", "subjects", minified=True)
 # Since October 2026 the page hero holds the category link, and on a research
 # post that is a paper elsewhere, the link to it ("Read the paper"). In
@@ -399,9 +423,10 @@ _ANTHROPIC_HERO_ACTIONS = _module_class("Actions", "Actions", minified=True)
 def _parse_anthropic(soup: BeautifulSoup, url: str) -> Post:
     """An anthropic.com news, research, or model-launch page.
 
-    All three put the body in a `Body` CSS-module div inside <article>; launch
-    pages add a footnotes section after it. Testimonial cards nest their own
-    `Body` divs, so only outermost ones are taken. The hero's action links
+    All three put the body in a `Body` CSS-module div inside <article>, which
+    an intro summary, footnotes and acknowledgments can surround; all are
+    taken, in page order. Testimonial cards nest their own `Body` divs, so
+    only outermost ones are taken. The hero's action links
     lead the body: for a paper published elsewhere, the body is often empty
     and that link is the post.
 
@@ -410,16 +435,16 @@ def _parse_anthropic(soup: BeautifulSoup, url: str) -> Post:
     the research team), then its topics.
     """
     root = soup.find("article") or soup
+    _standardize_footnotes(root)
+    parts = [_ANTHROPIC_BODY, _ANTHROPIC_FOOTNOTES, "footnotes", _ANTHROPIC_INTRO]
     bodies = [
         el
-        for el in root.find_all(class_=_ANTHROPIC_BODY)
-        if not el.find_parent(class_=_ANTHROPIC_BODY)
+        for el in root.find_all(class_=[*parts, _ANTHROPIC_SECTION])
+        if not el.find_parent(class_=parts)
+        and (el.parent is root or not any(_ANTHROPIC_SECTION.match(c) for c in el["class"]))
     ]
-    bodies += [
-        el
-        for el in root.find_all(class_=_ANTHROPIC_FOOTNOTES)
-        if not el.find_parent(class_=[_ANTHROPIC_BODY, _ANTHROPIC_FOOTNOTES])
-    ]
+    if not root.find(class_=_ANTHROPIC_BODY):
+        bodies = []  # the extras alone would hide a body the parser can't find
     actions = root.find(class_=_ANTHROPIC_HERO_ACTIONS)
     links = actions.find_all("a", href=True) if actions else []
     if links:
@@ -447,6 +472,113 @@ def _parse_anthropic(soup: BeautifulSoup, url: str) -> Post:
         bodies=bodies,
         date_text=eyebrow.get_text(strip=True) if eyebrow else "",
     )
+
+
+_FOOTNOTE_ID = re.compile(r"^footnote-(\d+)$")
+_FOOTNOTE_HREF = re.compile(r"^#footnote-(\d+)$")
+
+
+def _standardize_footnotes(root) -> None:
+    """Rewrite anthropic.com's footnotes, in place, to the markup Markdown
+    processors emit, which feed readers recognize:
+
+        <sup id="fnref:1"><a class="footnote" href="#fn:1">1</a></sup>
+        <div class="footnotes"><ol><li id="fn:1">… <a class="reversefootnote"
+        href="#fnref:1">↩</a></li></ol></div>
+
+    NetNewsWire shows a note in a popover only for `sup > a[href*="#fn"]`, and
+    hides the back link there by its class; the site's own `#footnote-1` is
+    just a jump link. Miniflux keeps ids on <li> and <sup> but not on <p>,
+    where the site puts them.
+
+    A footnotes section with no `footnote-N` ids (older launch pages) is left
+    alone. So is a reference whose note is missing.
+    """
+    notes = {}
+    for section in root.find_all(class_=_ANTHROPIC_FOOTNOTES):
+        items = section.find_all(id=_FOOTNOTE_ID)
+        if not items:
+            continue
+        ol = _FRAGMENT.new_tag("ol")
+        for position, item in enumerate(items, 1):
+            n = _FOOTNOTE_ID.match(item["id"])[1]
+            notes[n] = _standard_note(item, n)
+            if int(n) != position:
+                notes[n]["value"] = n
+            ol.append(notes[n])
+        standard = _FRAGMENT.new_tag("div", attrs={"class": "footnotes", "role": "doc-endnotes"})
+        heading = _FRAGMENT.new_tag("h2")
+        heading.string = "Footnotes"
+        standard.extend([heading, ol])
+        section.replace_with(standard)
+
+    ref_ids: dict[str, list[str]] = {n: [] for n in notes}
+
+    def link(ref, sup, n: str) -> None:
+        # Only a note's first reference gets the plain id; ids must be unique.
+        ref_id = f"fnref:{n}:{len(ref_ids[n])}" if ref_ids[n] else f"fnref:{n}"
+        ref_ids[n].append(ref_id)
+        ref.attrs = {
+            "class": "footnote",
+            "href": f"#fn:{n}",
+            "role": "doc-noteref",
+            "aria-label": f"Footnote {n}",
+        }
+        (ref if sup.get("id") else sup)["id"] = ref_id
+
+    for ref in root.find_all("a", href=_FOOTNOTE_HREF):
+        n = _FOOTNOTE_HREF.match(ref["href"])[1]
+        if n in notes:
+            in_sup = ref.parent.name == "sup"
+            link(ref, ref.parent if in_sup else ref.wrap(_FRAGMENT.new_tag("sup")), n)
+
+    # The site leaves references in captions unlinked. A bare <sup>N</sup> can
+    # also be an exponent, so take one only for a note nothing links to.
+    for sup in root.find_all("sup"):
+        n = sup.get_text(strip=True)
+        if ref_ids.get(n) == [] and not sup.find("a") and not sup.find_parent(["a", "li"]):
+            ref = _FRAGMENT.new_tag("a")
+            ref.string = n
+            sup.clear()
+            sup.append(ref)
+            link(ref, sup, n)
+
+    for n, note in notes.items():
+        paragraphs = note.find_all("p", recursive=False)
+        for ref_id in ref_ids[n]:
+            back = _FRAGMENT.new_tag(
+                "a",
+                attrs={
+                    "class": "reversefootnote",
+                    "href": f"#{ref_id}",
+                    "role": "doc-backlink",
+                    "aria-label": f"Back to reference {n}",
+                },
+            )
+            back.string = "↩"
+            (paragraphs[-1] if paragraphs else note).extend([" ", back])
+
+
+def _standard_note(item, n: str):
+    """An <li> with a footnote's content, minus its printed number and back link."""
+    for back in item.find_all(attrs={"role": "doc-backlink"}):
+        back.decompose()
+    label = item.find(["span", "sup"])
+    if label and label.get_text(strip=True).lstrip("0") == n:
+        label.decompose()
+    for span in item.find_all("span"):
+        if not span.contents:
+            span.decompose()  # held the back link
+    li = _FRAGMENT.new_tag("li", id=f"fn:{n}")
+    if item.name == "p":
+        paragraph = _FRAGMENT.new_tag("p")
+        paragraph.extend(list(item.contents))
+        li.append(paragraph)
+    else:
+        # Launch pages: <li><div class="…_text"><p>…</p></div></li>.
+        only = item.find("div", recursive=False)
+        li.extend(list((only or item).contents))
+    return li
 
 
 def _external_post(
@@ -511,19 +643,23 @@ def _parse_iso(value: str) -> datetime | None:
     return dt.astimezone(UTC).replace(microsecond=0)
 
 
+_HIDDEN_STYLE = re.compile(r"\s*visibility:\s*hidden;?\s*")
 _URL_ATTRS = ("href", "src", "poster")
 
 
 def _clean_external_body(el, base_url: str) -> str:
     """Make an off-site body safe to lift into a feed: drop interactive
-    controls, swap inline SVG figures for a link, and make relative URLs
-    absolute (both hosts serve images and video from root-relative paths,
-    which a feed reader would resolve against the wrong site).
+    controls, swap inline SVG figures for a link, show what the site hides
+    until it scrolls into view, and make relative URLs absolute (both hosts
+    serve images and video from root-relative paths, which a feed reader would
+    resolve against the wrong site).
     """
     for junk in el.find_all(["button", "script", "style", "noscript", "input"]):
         junk.decompose()
     _replace_svg_figures(el, base_url)
-    for tag in el.find_all(True):
+    for tag in [el, *el.find_all(True)]:
+        if _HIDDEN_STYLE.fullmatch(tag.get("style") or ""):
+            del tag["style"]
         for attr in _URL_ATTRS:
             if tag.get(attr) and not tag[attr].startswith("#"):
                 tag[attr] = urljoin(base_url, tag[attr])
